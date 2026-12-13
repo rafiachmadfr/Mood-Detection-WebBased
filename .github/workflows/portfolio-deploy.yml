@@ -2,6 +2,12 @@ name: Deploy Portfolio to VPS
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - 'site/**'
+      - '.github/workflows/portfolio-deploy.yml'
 
 permissions:
   contents: read
@@ -88,10 +94,38 @@ jobs:
           ssh "${SSH_ARGS[@]}" health \
             | grep -Fx "PROJECT=$PROJECT"
 
-          {
-            cat "$RUNNER_TEMP/build.sha256"
-            cat "$RUNNER_TEMP/build.tar.gz"
-          } | ssh "${SSH_ARGS[@]}" "deploy $PROJECT"
+          for attempt in $(seq 1 20); do
+
+            LOG="$RUNNER_TEMP/deployment-output.log"
+
+            if {
+              cat "$RUNNER_TEMP/build.sha256"
+              cat "$RUNNER_TEMP/build.tar.gz"
+            } | ssh "${SSH_ARGS[@]}" "deploy $PROJECT" > "$LOG" 2>&1; then
+
+              cat "$LOG"
+              exit 0
+
+            else
+
+              cat "$LOG"
+
+              if grep -Fq 'DEPLOYMENT_ERROR: [Errno 11] Resource temporarily unavailable' "$LOG"; then
+                echo "Deployment lock busy. Attempt $attempt/20"
+
+                if [ "$attempt" -lt 20 ]; then
+                  sleep 15
+                fi
+              else
+                exit 1
+              fi
+
+            fi
+
+          done
+
+          echo "Deployment lock retry limit exceeded"
+          exit 1
 
       - name: Public health check
         shell: bash
