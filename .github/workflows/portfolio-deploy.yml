@@ -1,0 +1,114 @@
+name: Deploy Portfolio to VPS
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: portfolio-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    env:
+      PROJECT: moodly
+      VPS_HOST: ${{ vars.VPS_HOST }}
+      VPS_PORT: ${{ vars.VPS_PORT }}
+      VPS_SSH_PRIVATE_KEY: ${{ secrets.VPS_SSH_PRIVATE_KEY }}
+      VPS_KNOWN_HOSTS: ${{ vars.VPS_KNOWN_HOSTS }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Validate production source
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          test -s site/index.html
+          test -z "$(find site ! -type f ! -type d -print -quit)"
+          test -z "$(find site -mindepth 1 -name '.*' -print -quit)"
+
+          echo "SOURCE_VALIDATION_PASS"
+
+      - name: Create deployment package
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          tar -czf "$RUNNER_TEMP/build.tar.gz" -C site .
+
+          sha256sum "$RUNNER_TEMP/build.tar.gz" \
+            | awk '{print $1}' \
+            > "$RUNNER_TEMP/build.sha256"
+
+      - name: Configure restricted SSH
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          install -d -m 700 "$HOME/.ssh"
+
+          printf '%s\n' "$VPS_SSH_PRIVATE_KEY" \
+            > "$HOME/.ssh/portfolio_key"
+
+          printf '%s\n' "$VPS_KNOWN_HOSTS" \
+            > "$HOME/.ssh/portfolio_known_hosts"
+
+          chmod 600 "$HOME/.ssh/portfolio_key"
+          chmod 600 "$HOME/.ssh/portfolio_known_hosts"
+
+      - name: Deploy project
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          SSH_ARGS=(
+            -T
+            -p "$VPS_PORT"
+            -i "$HOME/.ssh/portfolio_key"
+            -o BatchMode=yes
+            -o IdentitiesOnly=yes
+            -o StrictHostKeyChecking=yes
+            -o HostKeyAlias=portfolio-production
+            -o UserKnownHostsFile="$HOME/.ssh/portfolio_known_hosts"
+            -o ConnectTimeout=15
+            "portfolio-deploy@$VPS_HOST"
+          )
+
+          ssh "${SSH_ARGS[@]}" health \
+            | grep -Fx "PROJECT=$PROJECT"
+
+          {
+            cat "$RUNNER_TEMP/build.sha256"
+            cat "$RUNNER_TEMP/build.tar.gz"
+          } | ssh "${SSH_ARGS[@]}" "deploy $PROJECT"
+
+      - name: Public health check
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          STATUS=$(curl -sS --max-time 15 \
+            -o /dev/null -w '%{http_code}' \
+            "https://projects.rafiachmadfr.com/$PROJECT/")
+
+          test "$STATUS" = "200"
+
+          echo "PUBLIC_HEALTH_PASS"
+
+      - name: Remove deployment credentials
+        if: always()
+        shell: bash
+        run: |
+          rm -f "$HOME/.ssh/portfolio_key"
+          rm -f "$HOME/.ssh/portfolio_known_hosts"
